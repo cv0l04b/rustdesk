@@ -5409,77 +5409,96 @@ async fn hc_connection_(
 }
 
 pub mod peer_online {
+    use super::PUBLIC_SERVER;
     use hbb_common::{
         anyhow::bail,
-        config::{Config, CONNECT_TIMEOUT, READ_TIMEOUT},
+        config::{Config, CONNECT_TIMEOUT, READ_TIMEOUT, RENDEZVOUS_PORT, RENDEZVOUS_SERVERS},
+        futures::{stream, StreamExt},
         log,
         rendezvous_proto::*,
-        sleep,
         socket_client::connect_tcp,
         ResultType, Stream,
     };
+    use std::collections::HashMap;
 
-    pub async fn query_online_states<F: FnOnce(Vec<String>, Vec<String>)>(ids: Vec<String>, f: F) {
-        let test = false;
-        if test {
-            sleep(1.5).await;
-            let mut onlines = ids;
-            let offlines = onlines.drain((onlines.len() / 2)..).collect();
-            f(onlines, offlines)
-        } else {
-            let query_timeout = std::time::Duration::from_millis(3_000);
-            match query_online_states_(&ids, query_timeout).await {
-                Ok((onlines, offlines)) => {
-                    f(onlines, offlines);
+    fn group_online_ids(ids: &[String]) -> HashMap<&str, Vec<(&str, &str)>> {
+        let mut groups = HashMap::<_, Vec<_>>::new();
+        for original in ids {
+            let (id, server) = match original.split_once('@') {
+                Some((id, address)) => {
+                    let server = address.split('?').next().unwrap_or_default();
+                    if server.is_empty() {
+                        continue;
+                    }
+                    (id, server)
                 }
-                Err(e) => {
-                    log::debug!("query onlines, {}", &e);
-                }
+                None => (original.as_str(), ""),
+            };
+            let id = crate::ui_interface::handle_relay_id(id);
+            if !id.is_empty() {
+                groups.entry(server).or_default().push((id, original.as_str()));
             }
         }
+        groups
     }
 
-    async fn create_online_stream() -> ResultType<Stream> {
-        let (rendezvous_server, _servers, _contained) =
-            crate::get_rendezvous_server(READ_TIMEOUT).await;
-        let tmp: Vec<&str> = rendezvous_server.split(":").collect();
-        if tmp.len() != 2 {
-            bail!("Invalid server address: {}", rendezvous_server);
+    pub async fn query_online_states<F: FnOnce(Vec<String>, Vec<String>)>(ids: Vec<String>, f: F) {
+        let mut onlines = Vec::new();
+        let mut offlines = Vec::new();
+        let mut queries = stream::iter(group_online_ids(&ids))
+            .map(|(server, peers)| async move {
+                let timeout = std::time::Duration::from_secs(3);
+                let result = query_online_states_(server, &peers, timeout).await;
+                (server, result)
+            })
+            .buffer_unordered(8);
+        while let Some((server, result)) = queries.next().await {
+            match result {
+                Ok((online, offline)) => {
+                    onlines.extend(online);
+                    offlines.extend(offline);
+                }
+                Err(e) => log::trace!("Failed to query online states on {server}: {e}"),
+            }
         }
-        let port: u16 = tmp[1].parse()?;
-        if port == 0 {
-            bail!("Invalid server address: {}", rendezvous_server);
+        f(onlines, offlines);
+    }
+
+    async fn create_online_stream(server: &str) -> ResultType<Stream> {
+        let rendezvous_server = match server {
+            "" => crate::get_rendezvous_server(READ_TIMEOUT).await.0,
+            PUBLIC_SERVER => crate::check_port(RENDEZVOUS_SERVERS[0], RENDEZVOUS_PORT),
+            _ => crate::check_port(server, RENDEZVOUS_PORT),
+        };
+        let Some((host, port)) = hbb_common::socket_client::split_host_port(&rendezvous_server)
+        else {
+            bail!("Invalid server address: {rendezvous_server}");
+        };
+        if host.is_empty() || !(2..=65535).contains(&port) {
+            bail!("Invalid server address: {rendezvous_server}");
         }
-        let online_server = format!("{}:{}", tmp[0], port - 1);
+        let online_server = format!("{host}:{}", port - 1);
         connect_tcp(online_server, CONNECT_TIMEOUT).await
     }
 
     async fn query_online_states_(
-        ids: &Vec<String>,
+        server: &str,
+        peers: &[(&str, &str)],
         timeout: std::time::Duration,
     ) -> ResultType<(Vec<String>, Vec<String>)> {
         let mut msg_out = RendezvousMessage::new();
         msg_out.set_online_request(OnlineRequest {
             id: Config::get_id(),
-            peers: ids.clone(),
+            peers: peers.iter().map(|(id, _)| id.to_string()).collect(),
             ..Default::default()
         });
 
-        let mut socket = match create_online_stream().await {
-            Ok(s) => s,
-            Err(e) => {
-                log::debug!("Failed to create peers online stream, {e}");
-                return Ok((vec![], ids.clone()));
-            }
-        };
+        let mut socket = create_online_stream(server).await?;
         // TODO: Use long connections to avoid socket creation
         // If we use a Arc<Mutex<Option<FramedStream>>> to hold and reuse the previous socket,
         // we may face the following error:
         // An established connection was aborted by the software in your host machine. (os error 10053)
-        if let Err(e) = socket.send(&msg_out).await {
-            log::debug!("Failed to send peers online states query, {e}");
-            return Ok((vec![], ids.clone()));
-        }
+        socket.send(&msg_out).await?;
         // Retry for 2 times to get the online response
         for _ in 0..2 {
             if let Some(msg_in) =
@@ -5491,7 +5510,7 @@ pub mod peer_online {
                         let states = online_response.states;
                         // One bit per ID, rounded up to whole bytes:
                         // 0 IDs -> 0 bytes; 1..=8 -> 1; 9..=16 -> 2; 17..=24 -> 3.
-                        let required_len = ids.len().div_ceil(u8::BITS as usize);
+                        let required_len = peers.len().div_ceil(u8::BITS as usize);
                         if states.len() < required_len {
                             bail!(
                                 "Invalid online response: expected at least {required_len} state bytes, got {}",
@@ -5500,13 +5519,13 @@ pub mod peer_online {
                         }
                         let mut onlines = Vec::new();
                         let mut offlines = Vec::new();
-                        for i in 0..ids.len() {
+                        for (i, (_, original)) in peers.iter().enumerate() {
                             // bytes index from left to right
                             let bit_value = 0x01 << (7 - i % 8);
                             if (states[i / 8] & bit_value) == bit_value {
-                                onlines.push(ids[i].clone());
+                                onlines.push(original.to_string());
                             } else {
-                                offlines.push(ids[i].clone());
+                                offlines.push(original.to_string());
                             }
                         }
                         return Ok((onlines, offlines));
@@ -5526,8 +5545,34 @@ pub mod peer_online {
 
     #[cfg(test)]
     mod tests {
+        use super::group_online_ids;
         use crate::client::Client;
         use hbb_common::rendezvous_proto::IceCandidate;
+
+        #[test]
+        fn groups_status_queries_by_server_and_preserves_card_ids() {
+            let ids = [
+                "123",
+                "123@work.example",
+                "456@work.example?key=abc+/=",
+                "123/r@work.example:21126",
+                "123@public",
+                "456@",
+            ]
+            .map(String::from);
+            let groups = group_online_ids(&ids);
+            assert_eq!(groups.len(), 4);
+            assert_eq!(groups[""], [("123", "123")]);
+            assert_eq!(
+                groups["work.example"],
+                [
+                    ("123", "123@work.example"),
+                    ("456", "456@work.example?key=abc+/="),
+                ]
+            );
+            assert_eq!(groups["work.example:21126"], [("123", "123/r@work.example:21126")]);
+            assert_eq!(groups["public"], [("123", "123@public")]);
+        }
 
         #[test]
         fn accepts_webrtc_ice_by_session_key_only() {
